@@ -60,6 +60,8 @@ cargo build --release -p deenozor-gui
 
 ### Download the built app
 
+[**Download the latest release →**](https://github.com/maxime-del/Deenozor/releases/latest)
+
 Every `v*` tag — and every manual run of the [Release workflow](.github/workflows/release.yml)
 — publishes a GitHub Release containing:
 
