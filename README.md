@@ -58,12 +58,21 @@ cargo build --release -p deenozor-gui
 `build-windows.ps1` builds both clients. Release builds are windowed on Windows
 (no console flash).
 
-### Prebuilt artifact
+### Download the built app
 
-The [Windows build](.github/workflows/windows.yml) workflow runs on
-`windows-latest` and uploads `deenozor-windows-x64` containing both `.exe`
-files. Trigger it from the Actions tab (or push to `main` / a `v*` tag) and
-download the artifact.
+Every `v*` tag — and every manual run of the [Release workflow](.github/workflows/release.yml)
+— publishes a GitHub Release containing:
+
+- `deenozor-windows-x64-vX.zip` — both `.exe` files, README and LICENSE
+- `deenozor-gui.exe` and `deenozor.exe` on their own
+- `SHA256SUMS.txt`
+
+Download the zip, extract it anywhere, and run `deenozor-gui.exe`. No Rust, no
+installer. If Windows SmartScreen warns about the unsigned binary, choose
+**More info → Run anyway**.
+
+Regular pushes and pull requests run the [Windows build](.github/workflows/windows.yml)
+workflow and upload the same `.exe` files as short-lived Actions artifacts.
 
 ### Run on Linux or macOS (development)
 
@@ -200,7 +209,7 @@ src/                      library and CLI (deenozor)
 gui/                      desktop client (deenozor-gui)
 docs/screenshot.png       screenshot used above
 build-windows.ps1         one-command Windows build
-.github/workflows/        Windows CI that uploads both .exe files
+.github/workflows/        Windows CI and tagged GitHub releases
 ```
 
 ## Design notes
