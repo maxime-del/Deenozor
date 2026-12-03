@@ -1,0 +1,33 @@
+[package]
+name = "deenozor"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "A fast Deezer client and library for the terminal"
+license = "MIT"
+repository = "https://github.com/maxime-del/Deenozor"
+readme = "README.md"
+keywords = ["deezer", "music", "cli", "api"]
+categories = ["command-line-utilities", "api-bindings"]
+
+[workspace]
+members = ["gui"]
+resolver = "2"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+comfy-table = "7"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = "thin"
+strip = true

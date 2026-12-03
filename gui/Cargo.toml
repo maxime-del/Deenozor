@@ -1,0 +1,24 @@
+[package]
+name = "deenozor-gui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Native desktop GUI for Deenozor"
+license = "MIT"
+repository = "https://github.com/maxime-del/Deenozor"
+
+[[bin]]
+name = "deenozor-gui"
+path = "src/main.rs"
+
+[dependencies]
+deenozor = { path = ".." }
+dirs = "6"
+open = "5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }

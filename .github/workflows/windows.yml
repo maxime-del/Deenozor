@@ -1,0 +1,40 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build Windows client
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test library
+        run: cargo test -p deenozor
+
+      - name: Build desktop client
+        run: cargo build --release -p deenozor-gui
+
+      - name: Build command-line client
+        run: cargo build --release -p deenozor
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenozor-windows-x64
+          path: |
+            target/release/deenozor-gui.exe
+            target/release/deenozor.exe
+          if-no-files-found: error
