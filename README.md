@@ -244,6 +244,7 @@ Available methods include `search_tracks`, `search_albums`, `search_artists`,
 src/                      library and CLI (deenozor)
 gui/                      desktop client (deenozor-gui)
 docs/screenshot.png       screenshot used above
+assets/WebView2Loader.dll bundled with the portable Windows zip
 build-windows.ps1         one-command Windows build
 .github/workflows/        Windows CI and tagged GitHub releases
 ```

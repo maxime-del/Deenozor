@@ -43,13 +43,14 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/deenozor-gui.exe dist/
           Copy-Item target/release/deenozor.exe dist/
+          Copy-Item assets/WebView2Loader.dll dist/
           Copy-Item README.md dist/
           Copy-Item LICENSE dist/
 
           $zip = "deenozor-windows-x64-$env:VERSION.zip"
           Compress-Archive -Path dist/* -DestinationPath $zip -Force
 
-          $assets = @($zip, "target/release/deenozor-gui.exe", "target/release/deenozor.exe")
+          $assets = @($zip, "target/release/deenozor-gui.exe", "target/release/deenozor.exe", "assets/WebView2Loader.dll")
           $lines = foreach ($asset in $assets) {
             $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
             "$hash  $(Split-Path $asset -Leaf)"
