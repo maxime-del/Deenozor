@@ -10,6 +10,35 @@ use crate::app::{Action, DeenozorApp, Detail, Kind, PlaybackState, ResourceRef, 
 
 impl DeenozorApp {
     pub(crate) fn search_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
+        if self.web_mode {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("DEENOZOR").size(20.0).strong());
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Deezer full player").weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Library").clicked() {
+                        *action = Some(Action::CloseWebPlayer);
+                    }
+                    if ui
+                        .button("External")
+                        .on_hover_text("Open the same page in a separate Deezer app window")
+                        .clicked()
+                    {
+                        *action = Some(Action::OpenWebPlayerExternal);
+                    }
+                    let state = if self.signed_in {
+                        "signed in"
+                    } else {
+                        "sign in in the page"
+                    };
+                    ui.label(egui::RichText::new(state).weak().size(11.0));
+                });
+            });
+            ui.add_space(6.0);
+            return;
+        }
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("DEENOZOR").size(20.0).strong());

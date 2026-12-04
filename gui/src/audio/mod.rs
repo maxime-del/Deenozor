@@ -5,6 +5,7 @@
 //! tested; it advances the same progress state without opening an audio device.
 
 mod clock;
+mod id3;
 
 #[cfg(not(target_os = "windows"))]
 mod null;

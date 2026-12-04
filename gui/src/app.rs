@@ -14,6 +14,7 @@ use deenozor::DeezerClient;
 use eframe::egui;
 
 use crate::audio::AudioEngine;
+use crate::webview::{EmbeddedWebView, WebEvent};
 
 /// What kind of resource the search box queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +104,8 @@ pub enum Action {
     OpenWebPlayer {
         url: String,
     },
+    CloseWebPlayer,
+    OpenWebPlayerExternal,
     TogglePlay,
     NextTrack,
     PreviousTrack,
@@ -140,8 +143,14 @@ pub struct DeenozorApp {
     pub(crate) detail: Detail,
     pub(crate) status: String,
     pub(crate) busy: u32,
+    pub(crate) web_mode: bool,
+    pub(crate) signed_in: bool,
 
     audio: AudioEngine,
+    webview: EmbeddedWebView,
+    web_rx: Receiver<WebEvent>,
+    pending_web_url: Option<String>,
+    web_url: String,
     now_playing: Option<Track>,
     playback_state: PlaybackState,
     playback_duration: Duration,
@@ -161,6 +170,8 @@ impl DeenozorApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let (sender, receiver) = mpsc::channel();
+        let (web_sender, web_rx) = mpsc::channel();
+        let webview = EmbeddedWebView::new(web_sender);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -189,7 +200,13 @@ impl DeenozorApp {
             detail: Detail::None,
             status: "Search Deezer to get started — press Enter.".to_string(),
             busy: 0,
+            web_mode: false,
+            signed_in: false,
             audio,
+            webview,
+            web_rx,
+            pending_web_url: None,
+            web_url: String::new(),
             now_playing: None,
             playback_state: PlaybackState::Idle,
             playback_duration: Duration::from_secs(30),
@@ -213,18 +230,37 @@ impl DeenozorApp {
             } => self.start_save_preview(ctx, track_id, filename),
             Action::PlayQueue { tracks, index } => self.play_queue(ctx, tracks, index),
             Action::OpenWebPlayer { url } => {
-                if self.playback_state == PlaybackState::Playing {
-                    self.audio.pause();
-                    self.playback_state = PlaybackState::Paused;
+                if matches!(
+                    self.playback_state,
+                    PlaybackState::Playing | PlaybackState::Loading
+                ) {
+                    self.play_generation += 1;
+                    self.audio.stop();
+                    self.playback_state = PlaybackState::Idle;
                 }
-                match crate::web_player::open(&url) {
+                self.web_mode = true;
+                self.pending_web_url = Some(url.clone());
+                self.web_url = url;
+                self.status = "Opening Deezer's web player…".to_string();
+                ctx.request_repaint();
+            }
+            Action::CloseWebPlayer => {
+                self.webview.hide();
+                self.web_mode = false;
+                self.status = "Back to the library.".to_string();
+                ctx.request_repaint();
+            }
+            Action::OpenWebPlayerExternal => {
+                self.webview.hide();
+                self.web_mode = false;
+                match crate::web_player::open(&self.web_url) {
                     Ok(()) => {
                         self.status =
-                            "Opened Deezer's official web player — sign in there for full songs."
-                                .to_string();
+                            "Opened the external Deezer web player.".to_string();
                     }
                     Err(error) => self.status = error,
                 }
+                ctx.request_repaint();
             }
             Action::TogglePlay => self.toggle_playback(ctx),
             Action::NextTrack => self.next_track(ctx),
@@ -442,8 +478,7 @@ impl DeenozorApp {
         while let Ok(message) = self.receiver.try_recv() {
             self.busy = self.busy.saturating_sub(1);
 
-            match message {
-                Msg::Search { generation, result } => {
+            match message {                Msg::Search { generation, result } => {
                     if generation != self.search_generation {
                         continue;
                     }
@@ -511,18 +546,36 @@ impl DeenozorApp {
             }
         }
     }
+
+    fn poll_web_events(&mut self) {
+        while let Ok(event) = self.web_rx.try_recv() {
+            let WebEvent::Url(url) = event;
+            if url.contains("//www.deezer.com") && !url.contains("/login") {
+                if !self.signed_in {
+                    self.signed_in = true;
+                    self.status = "Signed in to Deezer — full songs are ready.".to_string();
+                }
+            } else if url.contains("account.deezer.com") && !self.signed_in {
+                self.status = "Sign in to Deezer to play full songs.".to_string();
+            }
+        }
+    }
 }
 
 impl eframe::App for DeenozorApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_messages();
+        self.poll_web_events();
 
         if self.pending_initial_search {
             self.pending_initial_search = false;
             self.start_search(ctx);
         }
 
-        if self.playback_state == PlaybackState::Playing && self.audio.is_finished() {
+        if !self.web_mode
+            && self.playback_state == PlaybackState::Playing
+            && self.audio.is_finished()
+        {
             self.next_track(ctx);
         }
 
@@ -531,29 +584,65 @@ impl eframe::App for DeenozorApp {
         egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
             self.search_panel(ui, &mut action);
         });
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            self.status_bar(ui);
-        });
-        egui::TopBottomPanel::bottom("player_bar")
-            .exact_height(88.0)
-            .show(ctx, |ui| {
-                self.player_panel(ui, &mut action);
+
+        if self.web_mode {
+            let mut content_rect = None;
+            egui::CentralPanel::default().show(ctx, |ui| {
+                content_rect = Some(ui.max_rect());
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Loading Deezer…").weak());
+                });
             });
-        egui::SidePanel::left("results_panel")
-            .resizable(true)
-            .default_width(430.0)
-            .show(ctx, |ui| {
-                self.results_panel(ui, &mut action);
+
+            if let Some(rect) = content_rect {
+                if let Some(url) = self.pending_web_url.take() {
+                    if let Err(error) = self.webview.show(frame, ctx, rect, &url) {
+                        self.web_mode = false;
+                        self.status = format!(
+                            "Embedded player unavailable ({error}); opening external Deezer."
+                        );
+                        if let Err(open_error) = crate::web_player::open(&url) {
+                            self.status = open_error;
+                        }
+                    } else {
+                        self.status =
+                            "Deezer web player ready — sign in for full songs.".to_string();
+                    }
+                } else {
+                    self.webview.set_bounds(rect);
+                }
+            }
+        } else {
+            self.webview.hide();
+
+            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                self.status_bar(ui);
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            self.detail_panel(ui, &mut action);
-        });
+            egui::TopBottomPanel::bottom("player_bar")
+                .exact_height(88.0)
+                .show(ctx, |ui| {
+                    self.player_panel(ui, &mut action);
+                });
+            egui::SidePanel::left("results_panel")
+                .resizable(true)
+                .default_width(430.0)
+                .show(ctx, |ui| {
+                    self.results_panel(ui, &mut action);
+                });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                self.detail_panel(ui, &mut action);
+            });
+        }
 
         if let Some(action) = action {
             self.handle(action, ctx);
         }
 
-        if self.busy > 0 || self.playback_state == PlaybackState::Playing {
+        if self.busy > 0
+            || (!self.web_mode && self.playback_state == PlaybackState::Playing)
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

@@ -38,7 +38,8 @@ impl AudioEngine {
 
     pub fn play(&mut self, bytes: Vec<u8>) -> Result<Duration, String> {
         if let Some(stream) = &self.stream {
-            let decoder = Decoder::new(Cursor::new(bytes))
+            let audio = super::id3::strip_id3(bytes);
+            let decoder = Decoder::new(Cursor::new(audio))
                 .map_err(|error| format!("Could not decode preview: {error}"))?;
             let duration = decoder
                 .total_duration()

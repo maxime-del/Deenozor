@@ -25,9 +25,11 @@ What it does:
 - Play previews **inside the app** with a persistent Deezer-style player bar:
   cover art, play/pause, seek, volume, previous/next and automatic queue
   advance. Clicking Play on a list queues the whole list from that track.
-- **Sign in and play full songs** through Deezer's official web player, opened
-  in a chrome-less Edge/Chromium window with a persistent profile. Deezer's own
-  player decodes the full tracks; the app never touches the DRM.
+- **Sign in and play full songs inside the app** through Deezer's official
+  player. On Windows the login/player is an embedded WebView2; the app sees the
+  navigation back to `deezer.com`, marks you signed in, and **Play full**
+  deep-links tracks, albums, artists and playlists into it. Deezer's own player
+  decodes the full tracks; the app never touches the DRM.
 - Save previews to `Downloads\Deenozor`.
 - Launch already searching: `deenozor-gui.exe "daft punk"`.
 
@@ -39,19 +41,21 @@ bar, volume, previous/next, and automatic advance through the queue. Play
 buttons appear on search results and every tracklist; **Play all** queues an
 album, playlist or artist top tracks.
 
-**Full songs (official player).** Click **Sign in** in the top bar. That opens
-Deezer's own sign-in page in a chrome-less Edge/Chromium window; after signing
-in, **Play full** on any track, album, artist or playlist opens it in that same
-web player. Full tracks are decoded by Deezer's licensed player, so your
-account and subscription work exactly as on deezer.com. Cookies persist in
-`%LOCALAPPDATA%\Deenozor\web-profile`, so you only sign in once.
+**Full songs (official player).** Click **Sign in** in the top bar. Deezer's
+official login/player opens as an embedded WebView2 inside the app window.
+After you sign in, navigating back to `www.deezer.com` is detected and the top
+bar shows **signed in**. Use **Play full** on any track, album, artist or
+playlist to deep-link it into that embedded player. Full tracks are decoded by
+Deezer's licensed player, so your account and subscription work exactly as on
+deezer.com. Cookies persist in `%LOCALAPPDATA%\Deenozor\webview2`, so you only
+sign in once.
 
-This is the same model as
-[deezer-discord-rpc](https://github.com/CuteTenshii/deezer-discord-rpc): host
-Deezer's official player instead of breaking its DRM. The native egui window
-stays the browser/queue/preview surface; the web-player window is the
-full-song surface. Windows uses Edge or Chrome in `--app` mode; other platforms
-use an installed Chromium/Chrome if present, otherwise the default browser.
+Windows 10/11 ships the WebView2 runtime through Edge. If WebView2 cannot be
+created, the app falls back to a chrome-less Edge/Chrome window (and the
+**External** button in the full-player bar does the same on demand). On other
+platforms the external Chromium window is the default. The native egui window
+stays the browser/queue/preview surface; the embedded player is the full-song
+surface.
 
 ### Build on Windows
 
@@ -96,8 +100,9 @@ Every `v*` tag — and every manual run of the [Release workflow](.github/workfl
 - `SHA256SUMS.txt`
 
 Download the zip, extract it anywhere, and run `deenozor-gui.exe`. No Rust, no
-installer. If Windows SmartScreen warns about the unsigned binary, choose
-**More info → Run anyway**.
+installer. The portable `builds` zip also bundles `WebView2Loader.dll` next to
+the executable; keep them in the same folder. If Windows SmartScreen warns
+about the unsigned binary, choose **More info → Run anyway**.
 
 Regular pushes and pull requests run the [Windows build](.github/workflows/windows.yml)
 workflow and upload the same `.exe` files as short-lived Actions artifacts.
