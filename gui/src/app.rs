@@ -1,9 +1,8 @@
-//! Application state and the async bridge to the Deezer client.
+//! Application state, playback queue and the async bridge to Deezer.
 //!
-//! All network work runs on a Tokio runtime. Results come back over a channel
-//! as [`Msg`] values; the UI thread drains them each frame and repaints when a
-//! task finishes. Generation counters drop stale responses when the user
-//! searches or clicks faster than the network answers.
+//! Network work runs on a Tokio runtime and reports back over a channel.
+//! Playback uses the public 30-second MP3 previews; the audio engine lives on
+//! the UI thread (rodio sinks are not Send), while downloads happen off-thread.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,6 +12,8 @@ use deenozor::models::{Album, Artist, Page, Playlist, Track};
 use deenozor::util::sanitize_filename;
 use deenozor::DeezerClient;
 use eframe::egui;
+
+use crate::audio::AudioEngine;
 
 /// What kind of resource the search box queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +78,32 @@ pub enum Detail {
     Playlist(Playlist),
 }
 
+/// State of the in-app player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackState {
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Error,
+}
+
 /// UI intents produced during a frame, applied after the panels are drawn.
 pub enum Action {
     Search,
     Select(ResourceRef),
     OpenLink(String),
-    Preview {
+    SavePreview {
         track_id: u64,
         filename: String,
-        play: bool,
     },
+    PlayQueue {
+        tracks: Vec<Track>,
+        index: usize,
+    },
+    TogglePlay,
+    NextTrack,
+    PreviousTrack,
 }
 
 /// Messages sent from Tokio tasks back to the UI thread.
@@ -99,9 +116,12 @@ enum Msg {
         generation: u64,
         result: Result<Detail, String>,
     },
-    Preview {
-        play: bool,
+    SavePreview {
         result: Result<PathBuf, String>,
+    },
+    AudioReady {
+        generation: u64,
+        result: Result<Vec<u8>, String>,
     },
 }
 
@@ -118,15 +138,25 @@ pub struct DeenozorApp {
     pub(crate) detail: Detail,
     pub(crate) status: String,
     pub(crate) busy: u32,
-    pending_initial_search: bool,
 
+    audio: AudioEngine,
+    now_playing: Option<Track>,
+    playback_state: PlaybackState,
+    playback_duration: Duration,
+    volume: f32,
+    queue: Vec<Track>,
+    queue_index: usize,
+
+    pending_initial_search: bool,
     search_generation: u64,
     detail_generation: u64,
+    play_generation: u64,
 }
 
 impl DeenozorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install_style(&cc.egui_ctx);
+        egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let (sender, receiver) = mpsc::channel();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -135,6 +165,8 @@ impl DeenozorApp {
             .build()
             .expect("failed to start the async runtime");
         let client = DeezerClient::new().expect("failed to create the Deezer client");
+        let mut audio = AudioEngine::new();
+        audio.set_volume(0.8);
 
         let initial_query = std::env::args()
             .skip(1)
@@ -155,9 +187,17 @@ impl DeenozorApp {
             detail: Detail::None,
             status: "Search Deezer to get started — press Enter.".to_string(),
             busy: 0,
+            audio,
+            now_playing: None,
+            playback_state: PlaybackState::Idle,
+            playback_duration: Duration::from_secs(30),
+            volume: 0.8,
+            queue: Vec::new(),
+            queue_index: 0,
             pending_initial_search,
             search_generation: 0,
             detail_generation: 0,
+            play_generation: 0,
         }
     }
 
@@ -170,13 +210,20 @@ impl DeenozorApp {
                     self.status = format!("Could not open link: {error}");
                 }
             }
-            Action::Preview {
+            Action::SavePreview {
                 track_id,
                 filename,
-                play,
-            } => self.start_preview(ctx, track_id, filename, play),
+            } => self.start_save_preview(ctx, track_id, filename),
+            Action::PlayQueue { tracks, index } => self.play_queue(ctx, tracks, index),
+            Action::TogglePlay => self.toggle_playback(ctx),
+            Action::NextTrack => self.next_track(ctx),
+            Action::PreviousTrack => self.previous_track(ctx),
         }
     }
+
+    // ------------------------------------------------------------------
+    // Search and detail loading
+    // ------------------------------------------------------------------
 
     fn start_search(&mut self, ctx: &egui::Context) {
         let query = self.query.trim().to_string();
@@ -225,23 +272,160 @@ impl DeenozorApp {
         });
     }
 
-    fn start_preview(&mut self, ctx: &egui::Context, track_id: u64, filename: String, play: bool) {
+    fn start_save_preview(&mut self, ctx: &egui::Context, track_id: u64, filename: String) {
         self.busy += 1;
-        self.status = if play {
-            "Downloading preview…".to_string()
-        } else {
-            "Saving preview…".to_string()
-        };
+        self.status = "Saving preview…".to_string();
 
         let sender = self.sender.clone();
         let client = self.client.clone();
         let ctx = ctx.clone();
         self.runtime.spawn(async move {
-            let result = run_preview(&client, track_id, &filename, play).await;
-            let _ = sender.send(Msg::Preview { play, result });
+            let result = run_save_preview(&client, track_id, &filename).await;
+            let _ = sender.send(Msg::SavePreview { result });
             ctx.request_repaint();
         });
     }
+
+    // ------------------------------------------------------------------
+    // Playback
+    // ------------------------------------------------------------------
+
+    fn play_queue(&mut self, ctx: &egui::Context, tracks: Vec<Track>, index: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.queue = tracks;
+        self.queue_index = index.min(self.queue.len() - 1);
+        self.start_current(ctx);
+    }
+
+    fn start_current(&mut self, ctx: &egui::Context) {
+        let Some(track) = self.queue.get(self.queue_index).cloned() else {
+            return;
+        };
+
+        self.audio.stop();
+        self.now_playing = Some(track.clone());
+        self.play_generation += 1;
+        let generation = self.play_generation;
+        self.playback_state = PlaybackState::Loading;
+        self.playback_duration = Duration::from_secs(30);
+
+        let Some(preview) = track.preview.clone() else {
+            self.playback_state = PlaybackState::Error;
+            self.status = format!("No public preview for \"{}\".", track.title);
+            return;
+        };
+
+        self.busy += 1;
+        self.status = format!("Loading preview: {}", track.title);
+
+        let sender = self.sender.clone();
+        let client = self.client.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = client.fetch_bytes(&preview).await.map_err(as_string);
+            let _ = sender.send(Msg::AudioReady { generation, result });
+            ctx.request_repaint();
+        });
+    }
+
+    fn toggle_playback(&mut self, ctx: &egui::Context) {
+        match self.playback_state {
+            PlaybackState::Playing => {
+                self.audio.pause();
+                self.playback_state = PlaybackState::Paused;
+            }
+            PlaybackState::Paused => {
+                if self.audio.is_finished() {
+                    self.start_current(ctx);
+                } else {
+                    self.audio.resume();
+                    self.playback_state = PlaybackState::Playing;
+                }
+            }
+            PlaybackState::Idle | PlaybackState::Error => {
+                if self.now_playing.is_some() {
+                    if self.queue.is_empty() {
+                        if let Some(track) = self.now_playing.clone() {
+                            self.queue = vec![track];
+                            self.queue_index = 0;
+                        }
+                    }
+                    self.start_current(ctx);
+                }
+            }
+            PlaybackState::Loading => {}
+        }
+    }
+
+    fn next_track(&mut self, ctx: &egui::Context) {
+        if self.queue_index + 1 < self.queue.len() {
+            self.queue_index += 1;
+            self.start_current(ctx);
+        } else {
+            self.audio.stop();
+            self.playback_state = PlaybackState::Idle;
+            self.status = "Queue finished.".to_string();
+        }
+    }
+
+    fn previous_track(&mut self, ctx: &egui::Context) {
+        if self.audio.position() > Duration::from_secs(3) {
+            self.audio.seek(Duration::ZERO);
+            if self.playback_state == PlaybackState::Paused {
+                self.audio.resume();
+                self.playback_state = PlaybackState::Playing;
+            }
+        } else if self.queue_index > 0 {
+            self.queue_index -= 1;
+            self.start_current(ctx);
+        } else {
+            self.audio.seek(Duration::ZERO);
+            if self.playback_state == PlaybackState::Paused {
+                self.audio.resume();
+                self.playback_state = PlaybackState::Playing;
+            }
+        }
+    }
+
+    pub(crate) fn now_playing(&self) -> Option<&Track> {
+        self.now_playing.as_ref()
+    }
+
+    pub(crate) fn playback_state(&self) -> PlaybackState {
+        self.playback_state
+    }
+
+    pub(crate) fn playback_duration(&self) -> Duration {
+        self.playback_duration
+    }
+
+    pub(crate) fn playback_position(&self) -> Duration {
+        self.audio.position()
+    }
+
+    pub(crate) fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub(crate) fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.audio.set_volume(self.volume);
+    }
+
+    pub(crate) fn seek_to(&mut self, position: Duration) {
+        if matches!(
+            self.playback_state,
+            PlaybackState::Playing | PlaybackState::Paused
+        ) {
+            self.audio.seek(position);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Message pump
+    // ------------------------------------------------------------------
 
     fn poll_messages(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
@@ -275,23 +459,44 @@ impl DeenozorApp {
                         Err(error) => self.status = error,
                     }
                 }
-                Msg::Preview { play, result } => match result {
-                    Ok(path) => {
-                        if play {
-                            match open::that(&path) {
-                                Ok(()) => {
-                                    self.status = format!("Playing preview: {}", path.display())
-                                }
-                                Err(error) => {
-                                    self.status = format!("Could not open preview: {error}")
-                                }
-                            }
-                        } else {
-                            self.status = format!("Saved preview to {}", path.display());
-                        }
-                    }
+                Msg::SavePreview { result } => match result {
+                    Ok(path) => self.status = format!("Saved preview to {}", path.display()),
                     Err(error) => self.status = error,
                 },
+                Msg::AudioReady { generation, result } => {
+                    if generation != self.play_generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(bytes) => match self.audio.play(bytes) {
+                            Ok(duration) => {
+                                self.playback_duration = duration;
+                                self.playback_state = PlaybackState::Playing;
+                                let title = self
+                                    .now_playing
+                                    .as_ref()
+                                    .map(|track| track.title.as_str())
+                                    .unwrap_or("preview");
+                                let suffix = if cfg!(target_os = "windows")
+                                    && self.audio.is_silent()
+                                {
+                                    " (silent: no audio device)"
+                                } else {
+                                    ""
+                                };
+                                self.status = format!("Playing preview: {title}{suffix}");
+                            }
+                            Err(error) => {
+                                self.playback_state = PlaybackState::Error;
+                                self.status = error;
+                            }
+                        },
+                        Err(error) => {
+                            self.playback_state = PlaybackState::Error;
+                            self.status = error;
+                        }
+                    }
+                }
             }
         }
     }
@@ -306,6 +511,10 @@ impl eframe::App for DeenozorApp {
             self.start_search(ctx);
         }
 
+        if self.playback_state == PlaybackState::Playing && self.audio.is_finished() {
+            self.next_track(ctx);
+        }
+
         let mut action: Option<Action> = None;
 
         egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
@@ -314,6 +523,11 @@ impl eframe::App for DeenozorApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             self.status_bar(ui);
         });
+        egui::TopBottomPanel::bottom("player_bar")
+            .exact_height(88.0)
+            .show(ctx, |ui| {
+                self.player_panel(ui, &mut action);
+            });
         egui::SidePanel::left("results_panel")
             .resizable(true)
             .default_width(430.0)
@@ -328,7 +542,7 @@ impl eframe::App for DeenozorApp {
             self.handle(action, ctx);
         }
 
-        if self.busy > 0 {
+        if self.busy > 0 || self.playback_state == PlaybackState::Playing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -409,11 +623,10 @@ async fn run_detail(client: &DeezerClient, resource: ResourceRef) -> Result<Deta
     }
 }
 
-async fn run_preview(
+async fn run_save_preview(
     client: &DeezerClient,
     track_id: u64,
     filename: &str,
-    play: bool,
 ) -> Result<PathBuf, String> {
     let track = client.track(track_id).await.map_err(as_string)?;
     let url = track
@@ -422,22 +635,13 @@ async fn run_preview(
         .ok_or_else(|| format!("No public preview for \"{}\".", track.title))?;
     let bytes = client.fetch_bytes(&url).await.map_err(as_string)?;
 
-    let directory = if play {
-        std::env::temp_dir().join("deenozor")
-    } else {
-        dirs::download_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Deenozor")
-    };
+    let directory = dirs::download_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Deenozor");
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
 
-    let base = if play {
-        format!("{filename} [{}]", track.id)
-    } else {
-        filename.to_string()
-    };
-    let path = directory.join(format!("{}.mp3", sanitize_filename(&base)));
+    let path = directory.join(format!("{}.mp3", sanitize_filename(filename)));
     std::fs::write(&path, bytes)
         .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
     Ok(path)

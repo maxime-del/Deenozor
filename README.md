@@ -22,10 +22,25 @@ What it does:
 - Search tracks, albums, artists and playlists from a single search bar.
 - Click a result to inspect it; click any track in an album, playlist or top
   tracks list to drill into that track.
-- Play a track's 30-second preview with your default audio player, or save it
-  to `Downloads\Deenozor`.
+- Play previews **inside the app** with a persistent Deezer-style player bar:
+  cover art, play/pause, seek, volume, previous/next and automatic queue
+  advance. Clicking Play on a list queues the whole list from that track.
+- Save previews to `Downloads\Deenozor`.
 - Open any item on Deezer in your browser.
 - Launch already searching: `deenozor-gui.exe "daft punk"`.
+
+### Playback and full tracks
+
+Audio plays in-app from Deezer's public 30-second preview URLs. The bottom bar
+mirrors Deezer: album art, title and artist, play/pause, a draggable progress
+bar, volume, previous/next, and automatic advance through the queue. Play
+buttons appear on search results and every tracklist; **Play all** queues an
+album, playlist or artist top tracks.
+
+Full-length streaming is not available through the public Deezer API. Full
+tracks are DRM-protected and require Deezer's licensed playback stack and a
+signed-in account; this client does not bypass that. The **Open on Deezer**
+button opens the full track on Deezer's site.
 
 ### Build on Windows
 
