@@ -48,13 +48,7 @@ impl DeenozorApp {
                             .weak()
                             .size(12.0),
                     );
-                    let tier = if user.can_lossless {
-                        "HiFi"
-                    } else if user.can_hq {
-                        "HQ"
-                    } else {
-                        "128"
-                    };
+                    let tier = if user.can_hq { "HQ" } else { "128" };
                     ui.label(egui::RichText::new(tier).weak().size(11.0));
                     if ui.button("Sign out").clicked() {
                         *action = Some(Action::Logout);
