@@ -136,6 +136,7 @@ struct AudioPayload {
     bytes: Vec<u8>,
     full: bool,
     warning: Option<String>,
+    duration_hint: Option<Duration>,
 }
 
 pub struct DeenozorApp {
@@ -411,6 +412,10 @@ impl DeenozorApp {
         let ctx = ctx.clone();
         let preview = track.preview.clone();
         let track_id = track.id;
+        let duration_hint = track
+            .duration
+            .map(Duration::from_secs)
+            .filter(|duration| !duration.is_zero());
         let format = session
             .as_ref()
             .map(|session| session.best_format())
@@ -427,6 +432,7 @@ impl DeenozorApp {
                                 bytes,
                                 full: true,
                                 warning: None,
+                                duration_hint,
                             }),
                         });
                         ctx.request_repaint();
@@ -442,6 +448,7 @@ impl DeenozorApp {
                         bytes,
                         full: false,
                         warning,
+                        duration_hint: None,
                     }),
                     Err(error) => Err(match warning {
                         Some(warning) => {
@@ -622,7 +629,7 @@ impl DeenozorApp {
                         continue;
                     }
                     match result {
-                        Ok(payload) => match self.audio.play(payload.bytes) {
+                        Ok(payload) => match self.audio.play(payload.bytes, payload.duration_hint) {
                             Ok(duration) => {
                                 self.playback_duration = duration;
                                 self.playback_state = PlaybackState::Playing;

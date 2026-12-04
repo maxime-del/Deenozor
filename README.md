@@ -46,12 +46,13 @@ and sent only to `deezer.com`. **Sign out** removes it.
 
 Full playback flow:
 
-1. `deezer.getUserData` → API token, license token, account format flags.
-2. `song.getData` → per-track token.
-3. `media.deezer.com/v1/get_url` → encrypted stream URL.
-4. Every third 2048-byte chunk is Blowfish-CBC decrypted (key from
+1. ARL → `auth.deezer.com/login/arl` → short-lived JWT.
+2. Pipe GraphQL `track(trackId)` → media token.
+3. `deezer.getUserData` → license token and account format flags.
+4. `media.deezer.com/v1/get_url` → encrypted stream URL.
+5. Every third 2048-byte chunk is Blowfish-CBC decrypted (key from
    `md5(track_id)` XOR `g4el58wc0zvf9na1`, IV `00..07`, cipher reset per chunk).
-5. rodio decodes the decrypted MP3 and plays it natively.
+6. rodio decodes the decrypted MP3 and plays it natively.
 
 Format selection is automatic: MP3 320 for HQ accounts, MP3 128 otherwise. If a
 full stream is refused (region, licence, expired ARL), the app falls back to the
@@ -275,7 +276,9 @@ build-windows.ps1         one-command Windows build
 ## Design notes
 
 - **Two API surfaces.** Public `api.deezer.com` for search/metadata, no auth.
-  Private `gw-light` + `media.deezer.com` for account tokens and full streams.
+  Account/full playback uses `auth.deezer.com` (ARL → JWT), Pipe GraphQL (media
+  token), legacy `deezer.getUserData` (license token) and `media.deezer.com`
+  (stream URL).
 - **Typed, tolerant models.** Deezer omits fields depending on the endpoint, so
   non-essential fields are `Option` and unknown fields are ignored.
 - **Errors are values.** Deezer returns many errors with HTTP 200 and an

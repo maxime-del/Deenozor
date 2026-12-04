@@ -1,20 +1,22 @@
 //! Deezer account session and full-track streaming.
 //!
-//! The public API exposes previews only. Full tracks use Deezer's private
-//! web-player gateway:
+//! The current Deezer web player uses the Pipe GraphQL API:
 //!
-//! 1. ARL cookie → `deezer.getUserData` → API token + license token.
-//! 2. `song.getData` → per-track token.
-//! 3. `media.deezer.com/v1/get_url` → encrypted stream URL.
-//! 4. Blowfish-CBC decrypt every third 2048-byte chunk.
+//! 1. ARL cookie → `auth.deezer.com/login/arl` → short-lived JWT.
+//! 2. GraphQL `track(trackId)` → media token payload.
+//! 3. Legacy `deezer.getUserData` → license token (still works).
+//! 4. `media.deezer.com/v1/get_url` → encrypted stream URLs.
+//! 5. Blowfish-CBC decrypt every third 2048-byte chunk.
 //!
 //! The crypto is a port of the public reverse-engineered client behaviour:
 //! key bytes = `md5(track_id)` hex XOR `g4el58wc0zvf9na1`, IV = 00..07,
 //! cipher reset on every encrypted chunk.
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use blowfish::Blowfish;
 use cipher::generic_array::GenericArray;
 use cipher::{BlockDecrypt, KeyInit};
@@ -26,11 +28,24 @@ use serde_json::{json, Value};
 use crate::error::{Error, Result};
 
 const GATEWAY: &str = "https://www.deezer.com/ajax/gw-light.php";
+const AUTH: &str = "https://auth.deezer.com/login/arl";
+const PIPE: &str = "https://pipe.deezer.com/api";
 const MEDIA: &str = "https://media.deezer.com/v1/get_url";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
 const BF_SECRET: &[u8; 16] = b"g4el58wc0zvf9na1";
 const BF_IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
+const TRACK_QUERY: &str = r#"
+query GetTrack($trackId: String!) {
+  track(trackId: $trackId) {
+    id
+    media {
+      token { payload expiresAt }
+    }
+  }
+}
+"#;
 
 /// Requested full-stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,10 +81,11 @@ pub struct UserProfile {
 }
 
 struct State {
-    api_token: String,
     license_token: String,
     user: Option<UserProfile>,
     refreshed: Instant,
+    jwt: String,
+    jwt_expires: u64,
 }
 
 struct Inner {
@@ -85,7 +101,7 @@ pub struct DeezerSession {
 }
 
 impl DeezerSession {
-    /// Validate an ARL, fetch the user profile and tokens.
+    /// Validate an ARL, obtain the Pipe JWT and user profile.
     pub async fn login(arl: &str) -> Result<Self> {
         let arl = normalize_arl(arl)?;
         let http = Client::builder()
@@ -97,10 +113,11 @@ impl DeezerSession {
                 http,
                 arl,
                 state: Mutex::new(State {
-                    api_token: String::new(),
                     license_token: String::new(),
                     user: None,
                     refreshed: Instant::now(),
+                    jwt: String::new(),
+                    jwt_expires: 0,
                 }),
             }),
         };
@@ -124,73 +141,20 @@ impl DeezerSession {
         }
     }
 
-    /// Re-read user data, refreshing the API and license tokens.
+    /// Re-read the account profile/license and refresh the Pipe JWT.
     pub async fn refresh(&self) -> Result<()> {
-        let results = self
-            .gateway_once("deezer.getUserData", json!({}), false)
-            .await?;
-        let user = results
-            .get("USER")
-            .ok_or_else(|| Error::Private("missing USER in login response".into()))?;
-        let id = user.get("USER_ID").and_then(Value::as_u64).unwrap_or(0);
-        if id == 0 {
-            return Err(Error::Private(
-                "ARL invalide ou expiré (USER_ID = 0)".into(),
-            ));
-        }
-        let options = user.get("OPTIONS").cloned().unwrap_or(Value::Null);
-        let license_token = options
-            .get("license_token")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        if license_token.is_empty() {
-            return Err(Error::Private(
-                "compte sans license_token (abonnement/zone ?)".into(),
-            ));
-        }
-        let api_token = results
-            .get("checkForm")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let profile = UserProfile {
-            id,
-            name: user
-                .get("BLOG_NAME")
-                .and_then(Value::as_str)
-                .unwrap_or("Deezer user")
-                .to_string(),
-            country: options
-                .get("license_country")
-                .and_then(Value::as_str)
-                .or_else(|| results.get("COUNTRY").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string(),
-            can_hq: options.get("web_hq").and_then(Value::as_bool).unwrap_or(false)
-                || options
-                    .get("mobile_hq")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            can_lossless: options
-                .get("web_lossless")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || options
-                    .get("mobile_lossless")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-        };
-
+        let (profile, license_token) = self.fetch_user_data().await?;
+        let (jwt, jwt_expires) = self.fetch_jwt().await?;
         let mut state = self
             .inner
             .state
             .lock()
             .map_err(|_| Error::Private("session state poisoned".into()))?;
-        state.api_token = api_token;
         state.license_token = license_token;
         state.user = Some(profile);
         state.refreshed = Instant::now();
+        state.jwt = jwt;
+        state.jwt_expires = jwt_expires;
         Ok(())
     }
 
@@ -207,8 +171,9 @@ impl DeezerSession {
         if stale {
             self.refresh().await?;
         }
+
         let format = self.allowed_format(format);
-        let track_token = self.track_token(track_id).await?;
+        let track_token = self.fetch_track_media(track_id).await?;
         let license_token = {
             let state = self
                 .inner
@@ -241,9 +206,7 @@ impl DeezerSession {
 
         if let Some(errors) = value.pointer("/data/0/errors") {
             if errors.as_array().map_or(false, |list| !list.is_empty()) {
-                return Err(Error::Private(format!(
-                    "media get_url refusé: {errors}"
-                )));
+                return Err(Error::Private(format!("media get_url refusé: {errors}")));
             }
         }
         if !status.is_success() {
@@ -288,72 +251,57 @@ impl DeezerSession {
         Ok(data)
     }
 
-    async fn track_token(&self, track_id: u64) -> Result<String> {
-        let data = self
-            .gateway("song.getData", json!({ "sng_id": track_id }), true)
+    async fn fetch_track_media(&self, track_id: u64) -> Result<String> {
+        let jwt = self.ensure_jwt().await?;
+        let payload = json!({
+            "query": TRACK_QUERY,
+            "variables": { "trackId": track_id.to_string() }
+        });
+        let response = self
+            .inner
+            .http
+            .post(PIPE)
+            .header("Authorization", format!("Bearer {jwt}"))
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
             .await?;
-        data.get("TRACK_TOKEN")
+        let status = response.status();
+        let text = response.text().await?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| Error::Private(format!("réponse Pipe illisible: {error}")))?;
+
+        if !status.is_success() {
+            return Err(Error::Private(format!(
+                "Pipe GraphQL HTTP {status}: {}",
+                truncate(&text, 300)
+            )));
+        }
+        if let Some(errors) = value.get("errors") {
+            if errors.as_array().map_or(false, |list| !list.is_empty()) {
+                return Err(Error::Private(format!("Pipe GraphQL: {errors}")));
+            }
+        }
+        value
+            .pointer("/data/track/media/token/payload")
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
             .map(str::to_string)
             .ok_or_else(|| {
                 Error::Private(format!(
-                    "aucun TRACK_TOKEN pour la piste {track_id} (zone/abonnement ?)"
+                    "aucun media token pour la piste {track_id} (zone/abonnement ?)"
                 ))
             })
     }
 
-    fn allowed_format(&self, requested: StreamFormat) -> StreamFormat {
-        let user = self.user();
-        match (requested, user) {
-            (StreamFormat::Mp3_320, Some(user)) if user.can_hq => StreamFormat::Mp3_320,
-            _ => StreamFormat::Mp3_128,
-        }
-    }
-
-    async fn gateway(
-        &self,
-        method: &str,
-        payload: Value,
-        use_token: bool,
-    ) -> Result<Value> {
-        match self.gateway_once(method, payload.clone(), use_token).await {
-            Ok(value) => Ok(value),
-            Err(Error::Private(message))
-                if use_token
-                    && (message.contains("invalid api token")
-                        || message.contains("VALID_TOKEN_REQUIRED")) =>
-            {
-                self.refresh().await?;
-                self.gateway_once(method, payload, true).await
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn gateway_once(
-        &self,
-        method: &str,
-        payload: Value,
-        use_token: bool,
-    ) -> Result<Value> {
-        let api_token = if use_token {
-            self.inner
-                .state
-                .lock()
-                .map_err(|_| Error::Private("session state poisoned".into()))?
-                .api_token
-                .clone()
-        } else {
-            String::new()
-        };
-        let cid = rand::random::<u32>();
+    async fn fetch_user_data(&self) -> Result<(UserProfile, String)> {
+        let cid = rand::random::<u32>().to_string();
         let params = [
-            ("method", method.to_string()),
+            ("method", "deezer.getUserData".to_string()),
             ("input", "3".to_string()),
             ("api_version", "1.0".to_string()),
-            ("api_token", api_token),
-            ("cid", cid.to_string()),
+            ("api_token", "null".to_string()),
+            ("cid", cid),
         ];
         let response = self
             .inner
@@ -364,32 +312,170 @@ impl DeezerSession {
             .header("Origin", "https://www.deezer.com")
             .header("Referer", "https://www.deezer.com/")
             .header("Accept-Language", "en-US,en;q=0.9")
-            .json(&payload)
+            .json(&json!({}))
             .send()
             .await?;
         let status = response.status();
         let text = response.text().await?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| Error::Private(format!("réponse gateway illisible: {error}")))?;
-
         if let Some(error) = value.get("error") {
             if error.as_object().map_or(false, |map| !map.is_empty()) {
-                return Err(Error::Private(format!("gateway {method}: {error}")));
+                return Err(Error::Private(format!("gateway getUserData: {error}")));
             }
         }
         if !status.is_success() {
             return Err(Error::Private(format!(
-                "gateway {method} HTTP {status}"
+                "gateway getUserData HTTP {status}"
             )));
         }
         let results = value.get("results").cloned().unwrap_or(Value::Null);
-        if results.is_null() {
+        let user = results
+            .get("USER")
+            .ok_or_else(|| Error::Private("missing USER in login response".into()))?;
+        let id = user.get("USER_ID").and_then(Value::as_u64).unwrap_or(0);
+        if id == 0 {
+            return Err(Error::Private(
+                "ARL invalide ou expiré (USER_ID = 0)".into(),
+            ));
+        }
+        let options = user.get("OPTIONS").cloned().unwrap_or(Value::Null);
+        let license_token = options
+            .get("license_token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if license_token.is_empty() {
+            return Err(Error::Private(
+                "compte sans license_token (abonnement/zone ?)".into(),
+            ));
+        }
+        let profile = UserProfile {
+            id,
+            name: user
+                .get("BLOG_NAME")
+                .and_then(Value::as_str)
+                .unwrap_or("Deezer user")
+                .to_string(),
+            country: options
+                .get("license_country")
+                .and_then(Value::as_str)
+                .or_else(|| results.get("COUNTRY").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_string(),
+            can_hq: options.get("web_hq").and_then(Value::as_bool).unwrap_or(false)
+                || options
+                    .get("mobile_hq")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            can_lossless: options
+                .get("web_lossless")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || options
+                    .get("mobile_lossless")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+        };
+        Ok((profile, license_token))
+    }
+
+    async fn fetch_jwt(&self) -> Result<(String, u64)> {
+        let response = self
+            .inner
+            .http
+            .post(AUTH)
+            .query(&[("jo", "p"), ("rto", "c"), ("i", "c")])
+            .header("Cookie", format!("arl={}", self.inner.arl))
+            .header("Accept", "application/json")
+            .header("Content-Type", "application/json")
+            .header("Content-Length", "0")
+            .body("")
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
             return Err(Error::Private(format!(
-                "gateway {method} sans résultats"
+                "auth.deezer.com HTTP {status}: {}",
+                truncate(&text, 200)
             )));
         }
-        Ok(results)
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| Error::Private(format!("réponse auth illisible: {error}")))?;
+        let jwt = value
+            .get("jwt")
+            .and_then(Value::as_str)
+            .filter(|jwt| !jwt.is_empty())
+            .ok_or_else(|| Error::Private("auth.deezer.com n'a pas renvoyé de JWT".into()))?
+            .to_string();
+        let expires = jwt_expiry(&jwt)?;
+        Ok((jwt, expires))
     }
+
+    async fn ensure_jwt(&self) -> Result<String> {
+        let (jwt, expires) = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .map_err(|_| Error::Private("session state poisoned".into()))?;
+            (state.jwt.clone(), state.jwt_expires)
+        };
+        if !jwt.is_empty() && expires > unix_now() + 30 {
+            return Ok(jwt);
+        }
+        let (jwt, expires) = self.fetch_jwt().await?;
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| Error::Private("session state poisoned".into()))?;
+        state.jwt = jwt.clone();
+        state.jwt_expires = expires;
+        Ok(jwt)
+    }
+
+    fn allowed_format(&self, requested: StreamFormat) -> StreamFormat {
+        let user = self.user();
+        match (requested, user) {
+            (StreamFormat::Mp3_320, Some(user)) if user.can_hq => StreamFormat::Mp3_320,
+            _ => StreamFormat::Mp3_128,
+        }
+    }
+}
+
+fn truncate(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        value.to_string()
+    } else {
+        let mut clipped: String = value.chars().take(limit).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn jwt_expiry(jwt: &str) -> Result<u64> {
+    let segment = jwt
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| Error::Private("JWT sans payload".into()))?;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(segment.trim_end_matches('='))
+        .map_err(|error| Error::Private(format!("JWT payload invalide: {error}")))?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Private(format!("JWT payload JSON invalide: {error}")))?;
+    value
+        .get("exp")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::Private("JWT sans exp".into()))
 }
 
 /// Normalize a pasted ARL or `arl=...;` cookie fragment.
@@ -474,7 +560,10 @@ mod tests {
     #[test]
     fn key_matches_reference() {
         let key = blowfish_key(3_135_556);
-        assert_eq!(key, [108, 108, 102, 107, 57, 102, 44, 55, 101, 37, 117, 96, 60, 100, 52, 57]);
+        assert_eq!(
+            key,
+            [108, 108, 102, 107, 57, 102, 44, 55, 101, 37, 117, 96, 60, 100, 52, 57]
+        );
     }
 
     #[test]
@@ -508,8 +597,18 @@ mod tests {
     }
 
     #[test]
+    fn reads_jwt_expiry() {
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"exp":1234567890}"#);
+        let jwt = format!("e30.{payload}.sig");
+        assert_eq!(jwt_expiry(&jwt).unwrap(), 1_234_567_890);
+    }
+
+    #[test]
     fn normalizes_arl() {
-        assert_eq!(normalize_arl("  abcdefabcdefabcdefabcdef  ").unwrap(), "abcdefabcdefabcdefabcdef");
+        assert_eq!(
+            normalize_arl("  abcdefabcdefabcdefabcdef  ").unwrap(),
+            "abcdefabcdefabcdefabcdef"
+        );
         assert_eq!(
             normalize_arl("arl=abcdefabcdefabcdefabcdef; other=1").unwrap(),
             "abcdefabcdefabcdefabcdef"

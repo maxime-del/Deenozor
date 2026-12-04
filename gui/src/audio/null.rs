@@ -17,8 +17,12 @@ impl AudioEngine {
         }
     }
 
-    pub fn play(&mut self, _bytes: Vec<u8>) -> Result<Duration, String> {
-        let duration = Duration::from_secs(30);
+    pub fn play(
+        &mut self,
+        _bytes: Vec<u8>,
+        duration_hint: Option<Duration>,
+    ) -> Result<Duration, String> {
+        let duration = duration_hint.unwrap_or_else(|| Duration::from_secs(30));
         self.duration = duration;
         self.clock.play(duration);
         Ok(duration)

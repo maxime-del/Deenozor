@@ -36,13 +36,18 @@ impl AudioEngine {
         engine
     }
 
-    pub fn play(&mut self, bytes: Vec<u8>) -> Result<Duration, String> {
+    pub fn play(
+        &mut self,
+        bytes: Vec<u8>,
+        duration_hint: Option<Duration>,
+    ) -> Result<Duration, String> {
         if let Some(stream) = &self.stream {
             let audio = super::id3::strip_id3(bytes);
             let decoder = Decoder::new(Cursor::new(audio))
                 .map_err(|error| format!("Could not decode preview: {error}"))?;
             let duration = decoder
                 .total_duration()
+                .or(duration_hint)
                 .unwrap_or_else(|| Duration::from_secs(30));
             let sink = Sink::connect_new(stream.mixer());
             sink.set_volume(self.volume);
@@ -52,7 +57,7 @@ impl AudioEngine {
             self.clock.stop();
             Ok(duration)
         } else {
-            let duration = Duration::from_secs(30);
+            let duration = duration_hint.unwrap_or_else(|| Duration::from_secs(30));
             self.duration = duration;
             self.clock.play(duration);
             Ok(duration)

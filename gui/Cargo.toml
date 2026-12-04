@@ -1,6 +1,6 @@
 [package]
 name = "deenozor-gui"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Native desktop GUI for Deenozor"
