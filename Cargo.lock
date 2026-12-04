@@ -606,7 +606,7 @@ checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
 name = "deenozor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "deenozor-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "deenozor",
  "dirs",

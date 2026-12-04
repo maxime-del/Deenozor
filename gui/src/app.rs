@@ -92,7 +92,6 @@ pub enum PlaybackState {
 pub enum Action {
     Search,
     Select(ResourceRef),
-    OpenLink(String),
     SavePreview {
         track_id: u64,
         filename: String,
@@ -100,6 +99,9 @@ pub enum Action {
     PlayQueue {
         tracks: Vec<Track>,
         index: usize,
+    },
+    OpenWebPlayer {
+        url: String,
     },
     TogglePlay,
     NextTrack,
@@ -205,16 +207,25 @@ impl DeenozorApp {
         match action {
             Action::Search => self.start_search(ctx),
             Action::Select(resource) => self.start_detail(ctx, resource),
-            Action::OpenLink(url) => {
-                if let Err(error) = open::that(url) {
-                    self.status = format!("Could not open link: {error}");
-                }
-            }
             Action::SavePreview {
                 track_id,
                 filename,
             } => self.start_save_preview(ctx, track_id, filename),
             Action::PlayQueue { tracks, index } => self.play_queue(ctx, tracks, index),
+            Action::OpenWebPlayer { url } => {
+                if self.playback_state == PlaybackState::Playing {
+                    self.audio.pause();
+                    self.playback_state = PlaybackState::Paused;
+                }
+                match crate::web_player::open(&url) {
+                    Ok(()) => {
+                        self.status =
+                            "Opened Deezer's official web player — sign in there for full songs."
+                                .to_string();
+                    }
+                    Err(error) => self.status = error,
+                }
+            }
             Action::TogglePlay => self.toggle_playback(ctx),
             Action::NextTrack => self.next_track(ctx),
             Action::PreviousTrack => self.previous_track(ctx),

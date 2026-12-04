@@ -25,22 +25,33 @@ What it does:
 - Play previews **inside the app** with a persistent Deezer-style player bar:
   cover art, play/pause, seek, volume, previous/next and automatic queue
   advance. Clicking Play on a list queues the whole list from that track.
+- **Sign in and play full songs** through Deezer's official web player, opened
+  in a chrome-less Edge/Chromium window with a persistent profile. Deezer's own
+  player decodes the full tracks; the app never touches the DRM.
 - Save previews to `Downloads\Deenozor`.
-- Open any item on Deezer in your browser.
 - Launch already searching: `deenozor-gui.exe "daft punk"`.
 
 ### Playback and full tracks
 
-Audio plays in-app from Deezer's public 30-second preview URLs. The bottom bar
-mirrors Deezer: album art, title and artist, play/pause, a draggable progress
+**Preview player (native).** The bottom bar plays Deezer's public 30-second
+preview URLs: album art, title and artist, play/pause, a draggable progress
 bar, volume, previous/next, and automatic advance through the queue. Play
 buttons appear on search results and every tracklist; **Play all** queues an
 album, playlist or artist top tracks.
 
-Full-length streaming is not available through the public Deezer API. Full
-tracks are DRM-protected and require Deezer's licensed playback stack and a
-signed-in account; this client does not bypass that. The **Open on Deezer**
-button opens the full track on Deezer's site.
+**Full songs (official player).** Click **Sign in** in the top bar. That opens
+Deezer's own sign-in page in a chrome-less Edge/Chromium window; after signing
+in, **Play full** on any track, album, artist or playlist opens it in that same
+web player. Full tracks are decoded by Deezer's licensed player, so your
+account and subscription work exactly as on deezer.com. Cookies persist in
+`%LOCALAPPDATA%\Deenozor\web-profile`, so you only sign in once.
+
+This is the same model as
+[deezer-discord-rpc](https://github.com/CuteTenshii/deezer-discord-rpc): host
+Deezer's official player instead of breaking its DRM. The native egui window
+stays the browser/queue/preview surface; the web-player window is the
+full-song surface. Windows uses Edge or Chrome in `--app` mode; other platforms
+use an installed Chromium/Chrome if present, otherwise the default browser.
 
 ### Build on Windows
 

@@ -15,7 +15,7 @@ impl DeenozorApp {
             ui.label(egui::RichText::new("DEENOZOR").size(20.0).strong());
             ui.add_space(10.0);
 
-            let field_width = (ui.available_width() - 270.0).max(160.0);
+            let field_width = (ui.available_width() - 400.0).max(140.0);
             let response = ui.add_sized(
                 [field_width, 28.0],
                 egui::TextEdit::singleline(&mut self.query)
@@ -39,6 +39,18 @@ impl DeenozorApp {
                 .clicked();
             if clicked || (can_search && submitted) {
                 *action = Some(Action::Search);
+            }
+
+            if ui
+                .button("Sign in")
+                .on_hover_text(
+                    "Sign in to Deezer and play full songs in the official web player",
+                )
+                .clicked()
+            {
+                *action = Some(Action::OpenWebPlayer {
+                    url: crate::web_player::LOGIN_URL.to_string(),
+                });
             }
         });
         ui.add_space(6.0);
@@ -506,8 +518,14 @@ fn detail_header(
 
 fn open_button(ui: &mut egui::Ui, link: &Option<String>, action: &mut Option<Action>) {
     if let Some(link) = link {
-        if ui.button("Open on Deezer").clicked() {
-            *action = Some(Action::OpenLink(link.clone()));
+        if ui
+            .button("Play full")
+            .on_hover_text(
+                "Open this on Deezer's official web player — sign in for full tracks",
+            )
+            .clicked()
+        {
+            *action = Some(Action::OpenWebPlayer { url: link.clone() });
         }
     }
 }
@@ -577,7 +595,7 @@ fn track_detail(ui: &mut egui::Ui, track: &Track, action: &mut Option<Action>) {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "In-app playback uses Deezer's public 30-second preview. Save writes to Downloads/Deenozor.",
+                "Preview plays in-app (30s). Play full opens Deezer's official web player — sign in for full songs. Save writes to Downloads/Deenozor.",
             )
             .weak()
             .size(11.0),

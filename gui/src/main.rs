@@ -4,6 +4,7 @@
 mod app;
 mod audio;
 mod ui;
+mod web_player;
 
 use app::DeenozorApp;
 
