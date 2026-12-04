@@ -76,6 +76,9 @@ installer. If Windows SmartScreen warns about the unsigned binary, choose
 Regular pushes and pull requests run the [Windows build](.github/workflows/windows.yml)
 workflow and upload the same `.exe` files as short-lived Actions artifacts.
 
+If the Releases page is not available, the same portable zip is also kept on
+the [`builds` branch](https://github.com/maxime-del/Deenozor/tree/builds).
+
 ### Run on Linux or macOS (development)
 
 The same GUI runs anywhere eframe does:
