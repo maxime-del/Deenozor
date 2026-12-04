@@ -1,0 +1,18 @@
+Deenozor 0.4.1 - Windows x64 portable build
+
+Source commit: f0105cac68b764efca3bf92f2c1c5711a6f2dcae
+Tag: v0.4.1
+Built (UTC): 2026-12-04 02:01:23
+Toolchain: rustc 1.91.0, target x86_64-pc-windows-gnu, GCC 12.2.0 (MinGW-w64)
+Packaging: portable zip, no installer, no Rust, no WebView
+
+Full playback fix:
+- ARL is exchanged at auth.deezer.com for a Pipe JWT
+- Track media token comes from pipe.deezer.com GraphQL
+- License token comes from deezer.getUserData
+- media.deezer.com returns the encrypted stream
+- Blowfish-CBC decrypts every third 2048-byte chunk; rodio plays the MP3
+- The obsolete gw-light song.getData CSRF path is gone
+- MP3 320 for HQ accounts, MP3 128 otherwise, preview fallback
+
+The ARL is stored by the GUI at %APPDATA%\Deenozor\settings.json.
