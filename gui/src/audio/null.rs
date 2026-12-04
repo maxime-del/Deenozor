@@ -50,8 +50,4 @@ impl AudioEngine {
     pub fn is_finished(&self) -> bool {
         self.clock.is_finished()
     }
-
-    pub fn is_silent(&self) -> bool {
-        true
-    }
 }

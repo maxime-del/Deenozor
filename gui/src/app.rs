@@ -1,8 +1,9 @@
-//! Application state, playback queue and the async bridge to Deezer.
+//! Application state, native Deezer session and playback queue.
 //!
-//! Network work runs on a Tokio runtime and reports back over a channel.
-//! Playback uses the public 30-second MP3 previews; the audio engine lives on
-//! the UI thread (rodio sinks are not Send), while downloads happen off-thread.
+//! Search/browse metadata comes from the public API. When an ARL session is
+//! present, pressing play fetches the full encrypted stream, decrypts it in the
+//! worker and hands PCM-ready MP3 bytes to rodio. Without a session it falls
+//! back to the public 30-second preview.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,11 +11,11 @@ use std::time::Duration;
 
 use deenozor::models::{Album, Artist, Page, Playlist, Track};
 use deenozor::util::sanitize_filename;
-use deenozor::DeezerClient;
+use deenozor::{DeezerClient, DeezerSession, StreamFormat, UserProfile};
 use eframe::egui;
 
 use crate::audio::AudioEngine;
-use crate::webview::{EmbeddedWebView, WebEvent};
+use crate::settings::Settings;
 
 /// What kind of resource the search box queries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub enum Detail {
     Playlist(Playlist),
 }
 
-/// State of the in-app player.
+/// State of the player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Idle,
@@ -101,17 +102,14 @@ pub enum Action {
         tracks: Vec<Track>,
         index: usize,
     },
-    OpenWebPlayer {
-        url: String,
-    },
-    CloseWebPlayer,
-    OpenWebPlayerExternal,
     TogglePlay,
     NextTrack,
     PreviousTrack,
+    OpenLogin,
+    SubmitLogin,
+    Logout,
 }
 
-/// Messages sent from Tokio tasks back to the UI thread.
 enum Msg {
     Search {
         generation: u64,
@@ -126,8 +124,18 @@ enum Msg {
     },
     AudioReady {
         generation: u64,
-        result: Result<Vec<u8>, String>,
+        result: Result<AudioPayload, String>,
     },
+    Login {
+        result: Result<DeezerSession, String>,
+        arl: String,
+    },
+}
+
+struct AudioPayload {
+    bytes: Vec<u8>,
+    full: bool,
+    warning: Option<String>,
 }
 
 pub struct DeenozorApp {
@@ -143,15 +151,17 @@ pub struct DeenozorApp {
     pub(crate) detail: Detail,
     pub(crate) status: String,
     pub(crate) busy: u32,
-    pub(crate) web_mode: bool,
-    pub(crate) signed_in: bool,
+
+    pub(crate) login_open: bool,
+    pub(crate) login_arl: String,
+    pub(crate) login_busy: bool,
+    pub(crate) login_error: Option<String>,
+    session: Option<DeezerSession>,
+    settings: Settings,
 
     audio: AudioEngine,
-    webview: EmbeddedWebView,
-    web_rx: Receiver<WebEvent>,
-    pending_web_url: Option<String>,
-    web_url: String,
     now_playing: Option<Track>,
+    playing_full: bool,
     playback_state: PlaybackState,
     playback_duration: Duration,
     volume: f32,
@@ -170,8 +180,6 @@ impl DeenozorApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let (sender, receiver) = mpsc::channel();
-        let (web_sender, web_rx) = mpsc::channel();
-        let webview = EmbeddedWebView::new(web_sender);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -188,7 +196,7 @@ impl DeenozorApp {
             .join(" ");
         let pending_initial_search = !initial_query.trim().is_empty();
 
-        Self {
+        let mut app = Self {
             client,
             runtime,
             sender,
@@ -200,14 +208,15 @@ impl DeenozorApp {
             detail: Detail::None,
             status: "Search Deezer to get started — press Enter.".to_string(),
             busy: 0,
-            web_mode: false,
-            signed_in: false,
+            login_open: false,
+            login_arl: String::new(),
+            login_busy: false,
+            login_error: None,
+            session: None,
+            settings: Settings::load(),
             audio,
-            webview,
-            web_rx,
-            pending_web_url: None,
-            web_url: String::new(),
             now_playing: None,
+            playing_full: false,
             playback_state: PlaybackState::Idle,
             playback_duration: Duration::from_secs(30),
             volume: 0.8,
@@ -217,7 +226,12 @@ impl DeenozorApp {
             search_generation: 0,
             detail_generation: 0,
             play_generation: 0,
+        };
+
+        if let Some(arl) = app.settings.arl.clone() {
+            app.start_login(&cc.egui_ctx, arl);
         }
+        app
     }
 
     pub(crate) fn handle(&mut self, action: Action, ctx: &egui::Context) {
@@ -229,43 +243,64 @@ impl DeenozorApp {
                 filename,
             } => self.start_save_preview(ctx, track_id, filename),
             Action::PlayQueue { tracks, index } => self.play_queue(ctx, tracks, index),
-            Action::OpenWebPlayer { url } => {
-                if matches!(
-                    self.playback_state,
-                    PlaybackState::Playing | PlaybackState::Loading
-                ) {
-                    self.play_generation += 1;
-                    self.audio.stop();
-                    self.playback_state = PlaybackState::Idle;
-                }
-                self.web_mode = true;
-                self.pending_web_url = Some(url.clone());
-                self.web_url = url;
-                self.status = "Opening Deezer's web player…".to_string();
-                ctx.request_repaint();
-            }
-            Action::CloseWebPlayer => {
-                self.webview.hide();
-                self.web_mode = false;
-                self.status = "Back to the library.".to_string();
-                ctx.request_repaint();
-            }
-            Action::OpenWebPlayerExternal => {
-                self.webview.hide();
-                self.web_mode = false;
-                match crate::web_player::open(&self.web_url) {
-                    Ok(()) => {
-                        self.status =
-                            "Opened the external Deezer web player.".to_string();
-                    }
-                    Err(error) => self.status = error,
-                }
-                ctx.request_repaint();
-            }
             Action::TogglePlay => self.toggle_playback(ctx),
             Action::NextTrack => self.next_track(ctx),
             Action::PreviousTrack => self.previous_track(ctx),
+            Action::OpenLogin => {
+                self.login_open = true;
+                self.login_error = None;
+                self.login_arl.clear();
+            }
+            Action::SubmitLogin => {
+                let arl = self.login_arl.clone();
+                self.start_login(ctx, arl);
+            }
+            Action::Logout => {
+                self.session = None;
+                self.playing_full = false;
+                self.settings.arl = None;
+                if let Err(error) = self.settings.save() {
+                    self.status = error;
+                } else {
+                    self.status = "Signed out — previews only.".to_string();
+                }
+                self.login_open = false;
+                self.login_error = None;
+                self.login_arl.clear();
+            }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Account
+    // ------------------------------------------------------------------
+
+    fn start_login(&mut self, ctx: &egui::Context, arl: String) {
+        let arl = arl.trim().to_string();
+        if arl.is_empty() {
+            self.login_error = Some("ARL empty.".to_string());
+            return;
+        }
+        self.login_busy = true;
+        self.login_error = None;
+        self.busy += 1;
+        self.status = "Signing in to Deezer…".to_string();
+
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = DeezerSession::login(&arl).await.map_err(as_string);
+            let _ = sender.send(Msg::Login { result, arl });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(crate) fn user(&self) -> Option<UserProfile> {
+        self.session.as_ref().and_then(|session| session.user())
+    }
+
+    pub(crate) fn playing_full(&self) -> bool {
+        self.playing_full
     }
 
     // ------------------------------------------------------------------
@@ -356,22 +391,68 @@ impl DeenozorApp {
         self.play_generation += 1;
         let generation = self.play_generation;
         self.playback_state = PlaybackState::Loading;
-        self.playback_duration = Duration::from_secs(30);
+        self.playback_duration = track
+            .duration
+            .map(Duration::from_secs)
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or_else(|| Duration::from_secs(30));
+        self.busy += 1;
 
-        let Some(preview) = track.preview.clone() else {
-            self.playback_state = PlaybackState::Error;
-            self.status = format!("No public preview for \"{}\".", track.title);
-            return;
+        let session = self.session.clone();
+        let full_requested = session.is_some();
+        self.status = if full_requested {
+            format!("Loading full track: {}", track.title)
+        } else {
+            format!("Loading preview: {}", track.title)
         };
 
-        self.busy += 1;
-        self.status = format!("Loading preview: {}", track.title);
-
-        let sender = self.sender.clone();
         let client = self.client.clone();
+        let sender = self.sender.clone();
         let ctx = ctx.clone();
+        let preview = track.preview.clone();
+        let track_id = track.id;
+        let format = session
+            .as_ref()
+            .map(|session| session.best_format())
+            .unwrap_or(StreamFormat::Mp3_128);
+
         self.runtime.spawn(async move {
-            let result = client.fetch_bytes(&preview).await.map_err(as_string);
+            let mut warning = None;
+            if let Some(session) = session {
+                match session.fetch_full_track(track_id, format).await {
+                    Ok(bytes) => {
+                        let _ = sender.send(Msg::AudioReady {
+                            generation,
+                            result: Ok(AudioPayload {
+                                bytes,
+                                full: true,
+                                warning: None,
+                            }),
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Err(error) => warning = Some(error.to_string()),
+                }
+            }
+
+            let result = match preview {
+                Some(url) => match client.fetch_bytes(&url).await {
+                    Ok(bytes) => Ok(AudioPayload {
+                        bytes,
+                        full: false,
+                        warning,
+                    }),
+                    Err(error) => Err(match warning {
+                        Some(warning) => {
+                            format!("{warning}; preview also failed: {error}")
+                        }
+                        None => error.to_string(),
+                    }),
+                },
+                None => Err(warning
+                    .unwrap_or_else(|| "No full stream or public preview.".to_string())),
+            };
             let _ = sender.send(Msg::AudioReady { generation, result });
             ctx.request_repaint();
         });
@@ -478,7 +559,8 @@ impl DeenozorApp {
         while let Ok(message) = self.receiver.try_recv() {
             self.busy = self.busy.saturating_sub(1);
 
-            match message {                Msg::Search { generation, result } => {
+            match message {
+                Msg::Search { generation, result } => {
                     if generation != self.search_generation {
                         continue;
                     }
@@ -509,28 +591,53 @@ impl DeenozorApp {
                     Ok(path) => self.status = format!("Saved preview to {}", path.display()),
                     Err(error) => self.status = error,
                 },
+                Msg::Login { result, arl } => {
+                    self.login_busy = false;
+                    match result {
+                        Ok(session) => {
+                            let name = session
+                                .user()
+                                .map(|user| user.name)
+                                .unwrap_or_else(|| "Deezer user".to_string());
+                            self.session = Some(session);
+                            self.settings.arl = Some(arl);
+                            if let Err(error) = self.settings.save() {
+                                self.status = error;
+                            } else {
+                                self.status = format!("Signed in as {name}. Full tracks enabled.");
+                            }
+                            self.login_open = false;
+                            self.login_error = None;
+                            self.login_arl.clear();
+                        }
+                        Err(error) => {
+                            self.login_error = Some(error.clone());
+                            self.login_open = true;
+                            self.status = error;
+                        }
+                    }
+                }
                 Msg::AudioReady { generation, result } => {
                     if generation != self.play_generation {
                         continue;
                     }
                     match result {
-                        Ok(bytes) => match self.audio.play(bytes) {
+                        Ok(payload) => match self.audio.play(payload.bytes) {
                             Ok(duration) => {
                                 self.playback_duration = duration;
                                 self.playback_state = PlaybackState::Playing;
+                                self.playing_full = payload.full;
                                 let title = self
                                     .now_playing
                                     .as_ref()
                                     .map(|track| track.title.as_str())
-                                    .unwrap_or("preview");
-                                let suffix = if cfg!(target_os = "windows")
-                                    && self.audio.is_silent()
-                                {
-                                    " (silent: no audio device)"
-                                } else {
-                                    ""
-                                };
-                                self.status = format!("Playing preview: {title}{suffix}");
+                                    .unwrap_or("track");
+                                let mode = if payload.full { "full track" } else { "preview" };
+                                let note = payload
+                                    .warning
+                                    .map(|warning| format!(" — {warning}"))
+                                    .unwrap_or_default();
+                                self.status = format!("Playing {mode}: {title}{note}");
                             }
                             Err(error) => {
                                 self.playback_state = PlaybackState::Error;
@@ -546,36 +653,18 @@ impl DeenozorApp {
             }
         }
     }
-
-    fn poll_web_events(&mut self) {
-        while let Ok(event) = self.web_rx.try_recv() {
-            let WebEvent::Url(url) = event;
-            if url.contains("//www.deezer.com") && !url.contains("/login") {
-                if !self.signed_in {
-                    self.signed_in = true;
-                    self.status = "Signed in to Deezer — full songs are ready.".to_string();
-                }
-            } else if url.contains("account.deezer.com") && !self.signed_in {
-                self.status = "Sign in to Deezer to play full songs.".to_string();
-            }
-        }
-    }
 }
 
 impl eframe::App for DeenozorApp {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_messages();
-        self.poll_web_events();
 
         if self.pending_initial_search {
             self.pending_initial_search = false;
             self.start_search(ctx);
         }
 
-        if !self.web_mode
-            && self.playback_state == PlaybackState::Playing
-            && self.audio.is_finished()
-        {
+        if self.playback_state == PlaybackState::Playing && self.audio.is_finished() {
             self.next_track(ctx);
         }
 
@@ -584,65 +673,30 @@ impl eframe::App for DeenozorApp {
         egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
             self.search_panel(ui, &mut action);
         });
-
-        if self.web_mode {
-            let mut content_rect = None;
-            egui::CentralPanel::default().show(ctx, |ui| {
-                content_rect = Some(ui.max_rect());
-                ui.add_space(40.0);
-                ui.vertical_centered(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("Loading Deezer…").weak());
-                });
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            self.status_bar(ui);
+        });
+        egui::TopBottomPanel::bottom("player_bar")
+            .exact_height(88.0)
+            .show(ctx, |ui| {
+                self.player_panel(ui, &mut action);
             });
-
-            if let Some(rect) = content_rect {
-                if let Some(url) = self.pending_web_url.take() {
-                    if let Err(error) = self.webview.show(frame, ctx, rect, &url) {
-                        self.web_mode = false;
-                        self.status = format!(
-                            "Embedded player unavailable ({error}); opening external Deezer."
-                        );
-                        if let Err(open_error) = crate::web_player::open(&url) {
-                            self.status = open_error;
-                        }
-                    } else {
-                        self.status =
-                            "Deezer web player ready — sign in for full songs.".to_string();
-                    }
-                } else {
-                    self.webview.set_bounds(rect);
-                }
-            }
-        } else {
-            self.webview.hide();
-
-            egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-                self.status_bar(ui);
+        egui::SidePanel::left("results_panel")
+            .resizable(true)
+            .default_width(430.0)
+            .show(ctx, |ui| {
+                self.results_panel(ui, &mut action);
             });
-            egui::TopBottomPanel::bottom("player_bar")
-                .exact_height(88.0)
-                .show(ctx, |ui| {
-                    self.player_panel(ui, &mut action);
-                });
-            egui::SidePanel::left("results_panel")
-                .resizable(true)
-                .default_width(430.0)
-                .show(ctx, |ui| {
-                    self.results_panel(ui, &mut action);
-                });
-            egui::CentralPanel::default().show(ctx, |ui| {
-                self.detail_panel(ui, &mut action);
-            });
-        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.detail_panel(ui, &mut action);
+        });
+        self.login_window(ctx, &mut action);
 
         if let Some(action) = action {
             self.handle(action, ctx);
         }
 
-        if self.busy > 0
-            || (!self.web_mode && self.playback_state == PlaybackState::Playing)
-        {
+        if self.busy > 0 || self.playback_state == PlaybackState::Playing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

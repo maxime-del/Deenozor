@@ -3,9 +3,8 @@
 
 mod app;
 mod audio;
+mod settings;
 mod ui;
-mod web_player;
-mod webview;
 
 use app::DeenozorApp;
 

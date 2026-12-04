@@ -41,4 +41,8 @@ pub enum Error {
     /// The track exists but has no public preview.
     #[error("no preview available for track {0}")]
     NoPreview(u64),
+
+    /// An account/session or full-stream error from Deezer's private API.
+    #[error("Deezer account error: {0}")]
+    Private(String),
 }

@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use deenozor::models::Artist;
 use deenozor::util::{parse_deezer_url, sanitize_filename, Resource};
-use deenozor::DeezerClient;
+use deenozor::{DeezerClient, DeezerSession, StreamFormat};
 use serde::Serialize;
 
 use crate::cli::{
     ArtistArgs, ChartArgs, ChartKind, Cli, Command, GenreArgs, PreviewArgs, RadioArgs, SearchArgs,
-    SearchKind,
+    SearchKind, StreamArgs, StreamFormatArg,
 };
 use crate::render;
 
@@ -30,6 +30,8 @@ pub async fn run(cli: Cli) -> Result<()> {
         Command::Radios => radios(&client, json).await,
         Command::Radio(args) => radio(&client, args, json).await,
         Command::Preview(args) => preview(&client, args, json).await,
+        Command::Stream(args) => stream(&client, args, json).await,
+        Command::Account => account(json).await,
         Command::Link { url } => link(&client, &url, json).await,
     }
 }
@@ -319,4 +321,92 @@ async fn link(client: &DeezerClient, url: &str, json: bool) -> Result<()> {
         }
         Resource::Playlist(id) => show_playlist(client, id, json).await,
     }
+}
+
+async fn stream(client: &DeezerClient, args: StreamArgs, json: bool) -> Result<()> {
+    let arl = std::env::var("DEEZER_ARL")
+        .context("set DEEZER_ARL to your Deezer ARL cookie")?;
+    let session = DeezerSession::login(&arl).await?;
+    let user = session.user();
+    let format = match args.format {
+        StreamFormatArg::Auto => session.best_format(),
+        StreamFormatArg::Mp3_128 => StreamFormat::Mp3_128,
+        StreamFormatArg::Mp3_320 => {
+            if user.as_ref().map_or(false, |user| user.can_hq) {
+                StreamFormat::Mp3_320
+            } else {
+                StreamFormat::Mp3_128
+            }
+        }
+    };
+
+    let track = client.track(args.id).await.ok();
+    let bytes = session.fetch_full_track(args.id, format).await?;
+    let path = args
+        .output
+        .unwrap_or_else(|| PathBuf::from(format!("{}.mp3", args.id)));
+    std::fs::write(&path, &bytes)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+
+    if json {
+        let doc = serde_json::json!({
+            "track_id": args.id,
+            "title": track.as_ref().map(|track| track.title.clone()),
+            "artist": track.as_ref().and_then(|track| track.artist.as_ref()).map(|artist| artist.name.clone()),
+            "format": format.as_str(),
+            "file": path,
+            "bytes": bytes.len(),
+            "user": user.as_ref().map(|user| user.name.clone()),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        let title = track
+            .as_ref()
+            .map(|track| track.title.as_str())
+            .unwrap_or("track");
+        let artist = track
+            .as_ref()
+            .and_then(|track| track.artist.as_ref())
+            .map(|artist| artist.name.as_str())
+            .unwrap_or("unknown artist");
+        println!(
+            "Saved {} — {} ({}, {} bytes) to {}",
+            title,
+            artist,
+            format.label(),
+            bytes.len(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+async fn account(json: bool) -> Result<()> {
+    let arl = std::env::var("DEEZER_ARL")
+        .context("set DEEZER_ARL to your Deezer ARL cookie")?;
+    let session = DeezerSession::login(&arl).await?;
+    let user = session
+        .user()
+        .context("Deezer returned no account profile")?;
+    if json {
+        let doc = serde_json::json!({
+            "id": user.id,
+            "name": user.name,
+            "country": user.country,
+            "can_hq": user.can_hq,
+            "can_lossless": user.can_lossless,
+            "best_format": session.best_format().as_str(),
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        println!("Account:   {} (id {})", user.name, user.id);
+        println!("Country:   {}", user.country);
+        println!("HQ:        {}", if user.can_hq { "yes" } else { "no" });
+        println!(
+            "Lossless:  {}",
+            if user.can_lossless { "yes" } else { "no" }
+        );
+        println!("Streaming: {}", session.best_format().label());
+    }
+    Ok(())
 }

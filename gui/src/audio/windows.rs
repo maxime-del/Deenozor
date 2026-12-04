@@ -113,8 +113,4 @@ impl AudioEngine {
             None => self.clock.is_finished(),
         }
     }
-
-    pub fn is_silent(&self) -> bool {
-        self.stream.is_none()
-    }
 }

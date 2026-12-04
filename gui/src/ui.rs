@@ -1,50 +1,21 @@
-//! All widget code: search, results, detail cards, tracklists and the player.
+//! Widgets: search, results, detail cards, tracklists, player and login.
 
 use std::time::Duration;
 
 use deenozor::models::{Album, Artist, Playlist, Track};
-use deenozor::util::{format_duration, format_number};
+use deenozor::util::{clip, format_duration, format_number};
 use eframe::egui;
 
 use crate::app::{Action, DeenozorApp, Detail, Kind, PlaybackState, ResourceRef, Results};
 
 impl DeenozorApp {
     pub(crate) fn search_panel(&mut self, ui: &mut egui::Ui, action: &mut Option<Action>) {
-        if self.web_mode {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("DEENOZOR").size(20.0).strong());
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Deezer full player").weak());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Library").clicked() {
-                        *action = Some(Action::CloseWebPlayer);
-                    }
-                    if ui
-                        .button("External")
-                        .on_hover_text("Open the same page in a separate Deezer app window")
-                        .clicked()
-                    {
-                        *action = Some(Action::OpenWebPlayerExternal);
-                    }
-                    let state = if self.signed_in {
-                        "signed in"
-                    } else {
-                        "sign in in the page"
-                    };
-                    ui.label(egui::RichText::new(state).weak().size(11.0));
-                });
-            });
-            ui.add_space(6.0);
-            return;
-        }
-
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("DEENOZOR").size(20.0).strong());
             ui.add_space(10.0);
 
-            let field_width = (ui.available_width() - 400.0).max(140.0);
+            let field_width = (ui.available_width() - 470.0).max(150.0);
             let response = ui.add_sized(
                 [field_width, 28.0],
                 egui::TextEdit::singleline(&mut self.query)
@@ -55,7 +26,7 @@ impl DeenozorApp {
 
             egui::ComboBox::from_id_salt("search_kind")
                 .selected_text(self.kind.label())
-                .width(110.0)
+                .width(104.0)
                 .show_ui(ui, |ui| {
                     for kind in Kind::ALL {
                         ui.selectable_value(&mut self.kind, kind, kind.label());
@@ -70,19 +41,104 @@ impl DeenozorApp {
                 *action = Some(Action::Search);
             }
 
-            if ui
-                .button("Sign in")
-                .on_hover_text(
-                    "Sign in to Deezer and play full songs in the official web player",
-                )
-                .clicked()
-            {
-                *action = Some(Action::OpenWebPlayer {
-                    url: crate::web_player::LOGIN_URL.to_string(),
-                });
+            match self.user() {
+                Some(user) => {
+                    ui.label(
+                        egui::RichText::new(clip(&user.name, 18))
+                            .weak()
+                            .size(12.0),
+                    );
+                    let tier = if user.can_lossless {
+                        "HiFi"
+                    } else if user.can_hq {
+                        "HQ"
+                    } else {
+                        "128"
+                    };
+                    ui.label(egui::RichText::new(tier).weak().size(11.0));
+                    if ui.button("Sign out").clicked() {
+                        *action = Some(Action::Logout);
+                    }
+                }
+                None => {
+                    let label = if self.login_busy {
+                        "Signing in…"
+                    } else {
+                        "Sign in"
+                    };
+                    if ui
+                        .add_enabled(!self.login_busy, egui::Button::new(label))
+                        .clicked()
+                    {
+                        *action = Some(Action::OpenLogin);
+                    }
+                }
             }
         });
         ui.add_space(6.0);
+    }
+
+    pub(crate) fn login_window(
+        &mut self,
+        ctx: &egui::Context,
+        action: &mut Option<Action>,
+    ) {
+        if !self.login_open {
+            return;
+        }
+        let mut open = self.login_open;
+        egui::Window::new("Sign in to Deezer")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(
+                    "Paste your Deezer ARL cookie. It is stored locally and sent only to deezer.com.",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Deezer web > DevTools > Application > Cookies > arl. Paste the value.",
+                    )
+                    .weak()
+                    .size(11.0),
+                );
+                ui.add_space(8.0);
+
+                let response = ui.add_sized(
+                    [440.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.login_arl)
+                        .password(true)
+                        .hint_text("ARL value"),
+                );
+                let entered =
+                    response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let ready = !self.login_busy && !self.login_arl.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Sign in"))
+                        .clicked()
+                        || (ready && entered)
+                    {
+                        *action = Some(Action::SubmitLogin);
+                    }
+                    if self.login_busy {
+                        ui.spinner();
+                        ui.label("Checking with Deezer…");
+                    }
+                });
+
+                if let Some(error) = &self.login_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(220, 95, 95),
+                        egui::RichText::new(error).size(11.0),
+                    );
+                }
+            });
+        self.login_open = open;
     }
 
     pub(crate) fn status_bar(&self, ui: &mut egui::Ui) {
@@ -93,11 +149,12 @@ impl DeenozorApp {
             }
             ui.label(egui::RichText::new(self.status.as_str()).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("Deezer public API · 30s previews")
-                        .weak()
-                        .size(11.0),
-                );
+                let mode = if self.user().is_some() {
+                    "Deezer · full tracks"
+                } else {
+                    "Deezer · 30s previews"
+                };
+                ui.label(egui::RichText::new(mode).weak().size(11.0));
             });
         });
         ui.add_space(4.0);
@@ -109,6 +166,7 @@ impl DeenozorApp {
         let state = self.playback_state();
         let duration = self.playback_duration();
         let position = self.playback_position();
+        let full = self.playing_full();
         let mut volume = self.volume();
 
         ui.add_space(4.0);
@@ -125,14 +183,18 @@ impl DeenozorApp {
                         ui.add_space(8.0);
                         ui.vertical(|ui| {
                             ui.label(egui::RichText::new(track.title.as_str()).strong());
+                            ui.label(egui::RichText::new(artist_of(track)).weak().size(12.0));
+                            let badge = if full { "FULL" } else { "PREVIEW" };
+                            let color = if full {
+                                egui::Color32::from_rgb(120, 220, 150)
+                            } else {
+                                egui::Color32::from_rgb(120, 190, 255)
+                            };
                             ui.label(
-                                egui::RichText::new(artist_of(track)).weak().size(12.0),
-                            );
-                            ui.label(
-                                egui::RichText::new("PREVIEW")
+                                egui::RichText::new(badge)
                                     .weak()
                                     .size(10.0)
-                                    .color(egui::Color32::from_rgb(120, 190, 255)),
+                                    .color(color),
                             );
                         });
                     }
@@ -171,10 +233,7 @@ impl DeenozorApp {
                             "Play"
                         };
                         if ui
-                            .add_sized(
-                                [58.0, 28.0],
-                                egui::Button::new(label),
-                            )
+                            .add_sized([58.0, 28.0], egui::Button::new(label))
                             .clicked()
                         {
                             *action = Some(Action::TogglePlay);
@@ -395,7 +454,7 @@ impl DeenozorApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "Results and tracklists are clickable. Press play to listen.",
+                                        "Results and tracklists are clickable. Sign in for full tracks.",
                                     )
                                     .weak(),
                                 );
@@ -529,7 +588,11 @@ fn progress_bar(
         rect.min,
         egui::pos2(rect.left() + fill_width, rect.bottom()),
     );
-    painter.rect_filled(fill, egui::CornerRadius::same(4), egui::Color32::from_rgb(120, 190, 255));
+    painter.rect_filled(
+        fill,
+        egui::CornerRadius::same(4),
+        egui::Color32::from_rgb(120, 190, 255),
+    );
     (response, rect)
 }
 
@@ -543,20 +606,6 @@ fn detail_header(
         ui.add_space(12.0);
         ui.vertical(body);
     });
-}
-
-fn open_button(ui: &mut egui::Ui, link: &Option<String>, action: &mut Option<Action>) {
-    if let Some(link) = link {
-        if ui
-            .button("Play full")
-            .on_hover_text(
-                "Open this on Deezer's official web player — sign in for full tracks",
-            )
-            .clicked()
-        {
-            *action = Some(Action::OpenWebPlayer { url: link.clone() });
-        }
-    }
 }
 
 fn track_detail(ui: &mut egui::Ui, track: &Track, action: &mut Option<Action>) {
@@ -619,12 +668,11 @@ fn track_detail(ui: &mut egui::Ui, track: &Track, action: &mut Option<Action>) {
             } else {
                 ui.label(egui::RichText::new("No public preview.").weak());
             }
-            open_button(ui, &track.link, action);
         });
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(
-                "Preview plays in-app (30s). Play full opens Deezer's official web player — sign in for full songs. Save writes to Downloads/Deenozor.",
+                "Signed in: Play streams the full track natively. Signed out: 30-second preview. Save writes to Downloads/Deenozor.",
             )
             .weak()
             .size(11.0),
@@ -677,17 +725,14 @@ fn album_detail(ui: &mut egui::Ui, album: &Album, action: &mut Option<Action>) {
             });
 
         ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(tracks) = &album.tracks {
-                if !tracks.data.is_empty() && ui.button("Play all").clicked() {
-                    *action = Some(Action::PlayQueue {
-                        tracks: tracks.data.clone(),
-                        index: 0,
-                    });
-                }
+        if let Some(tracks) = &album.tracks {
+            if !tracks.data.is_empty() && ui.button("Play all").clicked() {
+                *action = Some(Action::PlayQueue {
+                    tracks: tracks.data.clone(),
+                    index: 0,
+                });
             }
-            open_button(ui, &album.link, action);
-        });
+        }
     });
 
     if let Some(tracks) = &album.tracks {
@@ -729,15 +774,12 @@ fn artist_detail(
             });
 
         ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            if !top.is_empty() && ui.button("Play top tracks").clicked() {
-                *action = Some(Action::PlayQueue {
-                    tracks: top.to_vec(),
-                    index: 0,
-                });
-            }
-            open_button(ui, &artist.link, action);
-        });
+        if !top.is_empty() && ui.button("Play top tracks").clicked() {
+            *action = Some(Action::PlayQueue {
+                tracks: top.to_vec(),
+                index: 0,
+            });
+        }
     });
 
     if !top.is_empty() {
@@ -792,17 +834,14 @@ fn playlist_detail(ui: &mut egui::Ui, playlist: &Playlist, action: &mut Option<A
         }
 
         ui.add_space(12.0);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(tracks) = &playlist.tracks {
-                if !tracks.data.is_empty() && ui.button("Play all").clicked() {
-                    *action = Some(Action::PlayQueue {
-                        tracks: tracks.data.clone(),
-                        index: 0,
-                    });
-                }
+        if let Some(tracks) = &playlist.tracks {
+            if !tracks.data.is_empty() && ui.button("Play all").clicked() {
+                *action = Some(Action::PlayQueue {
+                    tracks: tracks.data.clone(),
+                    index: 0,
+                });
             }
-            open_button(ui, &playlist.link, action);
-        });
+        }
     });
 
     if let Some(tracks) = &playlist.tracks {

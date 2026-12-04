@@ -11,8 +11,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     version,
     about = "Browse Deezer from the terminal",
     long_about = "Browse Deezer from the terminal: search, tracks, albums, artists, \
-                  playlists, charts, genres, radio stations and 30-second previews.\n\n\
-                  The public Deezer API needs no authentication."
+                  playlists, charts, genres, radio stations, previews and full-track \
+                  downloads with DEEZER_ARL.\n\n\
+                  The public Deezer API needs no authentication; full streams need an ARL."
 )]
 pub struct Cli {
     /// Print raw JSON instead of formatted output
@@ -56,6 +57,10 @@ pub enum Command {
     Radio(RadioArgs),
     /// Download a track's 30-second preview
     Preview(PreviewArgs),
+    /// Download a full track using DEEZER_ARL
+    Stream(StreamArgs),
+    /// Show the account from DEEZER_ARL
+    Account,
     /// Resolve a deezer.com link and show what it points at
     Link {
         /// A deezer.com URL (track, album, artist or playlist)
@@ -163,4 +168,25 @@ pub struct PreviewArgs {
     /// Only print the preview URL, do not download
     #[arg(long)]
     pub url: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StreamArgs {
+    /// Deezer track id
+    pub id: u64,
+
+    /// Output file (default: "<track-id>.mp3")
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Stream format; auto picks the best the account allows
+    #[arg(short, long, value_enum, default_value_t = StreamFormatArg::Auto)]
+    pub format: StreamFormatArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StreamFormatArg {
+    Auto,
+    Mp3_128,
+    Mp3_320,
 }

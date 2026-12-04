@@ -25,8 +25,10 @@
 pub mod client;
 pub mod error;
 pub mod models;
+pub mod private;
 pub mod util;
 
 pub use client::DeezerClient;
 pub use error::{Error, Result};
 pub use models::*;
+pub use private::{DeezerSession, StreamFormat, UserProfile};

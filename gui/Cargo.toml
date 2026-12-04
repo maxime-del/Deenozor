@@ -1,6 +1,6 @@
 [package]
 name = "deenozor-gui"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Native desktop GUI for Deenozor"
@@ -16,7 +16,8 @@ deenozor = { path = ".." }
 dirs = "6"
 egui_extras = { version = "0.33", features = ["image", "http"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -27,4 +28,3 @@ eframe = { version = "0.33", default-features = false, features = ["default_font
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rodio = { version = "0.21", default-features = false, features = ["playback", "mp3"] }
-wry = "0.57"
